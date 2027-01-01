@@ -14,6 +14,7 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.core.BlockPos;
 import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
@@ -62,7 +63,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.2");
+                .orElse("1.2.3");
     }
 
     @Override
@@ -313,34 +314,93 @@ public class AutoHuntClient implements ClientModInitializer {
                 .orElse(null);
     }
 
+    // v1.2.3：检查方块是否有碰撞箱。
+    private static boolean hasCollision(LocalPlayer player, BlockPos pos) {
+        return !player.level().getBlockState(pos)
+                .getCollisionShape(player.level(), pos).isEmpty();
+    }
+
+    // 检查前方落脚点。side=-1 左侧，side=1 右侧，side=0 正前方。
+    private static boolean safeAhead(LocalPlayer player, int side) {
+        double yaw = Math.toRadians(player.getYRot());
+        double forwardX = -Math.sin(yaw);
+        double forwardZ = Math.cos(yaw);
+        double rightX = Math.cos(yaw);
+        double rightZ = Math.sin(yaw);
+
+        int x = Mth.floor(player.getX() + forwardX * 0.85 + rightX * side * 0.55);
+        int z = Mth.floor(player.getZ() + forwardZ * 0.85 + rightZ * side * 0.55);
+        int y = Mth.floor(player.getY());
+
+        BlockPos feet = new BlockPos(x, y, z);
+        BlockPos head = feet.above();
+        BlockPos support = feet.below();
+
+        // 前方身体空间必须可通行，脚下必须有碰撞支撑。
+        return !hasCollision(player, feet)
+                && !hasCollision(player, head)
+                && hasCollision(player, support);
+    }
+
     private static void handleObstacle(
             Minecraft client, LocalPlayer player, boolean forItem) {
+        boolean forwardSafe = safeAhead(player, 0);
         boolean colliding = player.horizontalCollision && player.onGround();
-        if (colliding) {
+
+        if (!forwardSafe) {
+            // 前方没有安全落脚点：停止向前，避免走下悬崖。
+            stopForward(client);
             blockedTicks++;
-            if (strafeTicks <= 0 && blockedTicks >= 8) {
-                strafeTicks = 16;
-                strafeDir = -strafeDir;
-                blockedTicks = 0;
+
+            boolean leftSafe = safeAhead(player, -1);
+            boolean rightSafe = safeAhead(player, 1);
+
+            if (strafeTicks <= 0) {
+                if (leftSafe || rightSafe) {
+                    strafeDir = leftSafe && rightSafe
+                            ? -strafeDir
+                            : (rightSafe ? 1 : -1);
+                    strafeTicks = 12;
+                } else {
+                    clearStrafe(client);
+                    strafeTicks = 0;
+                }
             }
-            if (blockedTicks >= 35) {
-                if (forItem && currentItem != null) {
-                    ignoreItemId = currentItem.getId();
-                    ignoreItemTicks = 120;
-                    currentItem = null;
-                    itemTicks = 0;
-                } else if (currentMob != null) {
-                    ignoreMobId = currentMob.getId();
-                    ignoreMobTicks = 120;
-                    currentMob = null;
-                    mobTicks = 0;
+        } else if (colliding) {
+            blockedTicks++;
+
+            if (strafeTicks <= 0 && blockedTicks >= 6) {
+                boolean leftSafe = safeAhead(player, -1);
+                boolean rightSafe = safeAhead(player, 1);
+
+                if (leftSafe || rightSafe) {
+                    strafeDir = leftSafe && rightSafe
+                            ? -strafeDir
+                            : (rightSafe ? 1 : -1);
+                    strafeTicks = 12;
                 }
                 blockedTicks = 0;
-                strafeTicks = 0;
-                clearStrafe(client);
             }
         } else {
             blockedTicks = Math.max(0, blockedTicks - 1);
+        }
+
+        if (blockedTicks >= 35) {
+            if (forItem && currentItem != null) {
+                ignoreItemId = currentItem.getId();
+                ignoreItemTicks = 120;
+                currentItem = null;
+                itemTicks = 0;
+            } else if (currentMob != null) {
+                ignoreMobId = currentMob.getId();
+                ignoreMobTicks = 120;
+                currentMob = null;
+                mobTicks = 0;
+            }
+
+            blockedTicks = 0;
+            strafeTicks = 0;
+            clearStrafe(client);
         }
 
         if (strafeTicks > 0) {
@@ -355,12 +415,10 @@ public class AutoHuntClient implements ClientModInitializer {
             Minecraft client, LocalPlayer player, LivingEntity target) {
         if (target == null || !target.isAlive() || client.gameMode == null) return;
         if (attackCooldownTicks > 0) return;
-
         if (player.getAttackStrengthScale(0.5F) < 0.9F) return;
 
         client.gameMode.attack(player, target);
 
-        // 新版 Minecraft 的挥手动画需要三个参数。
         player.swing(
                 InteractionHand.MAIN_HAND,
                 SwingAnimation.DEFAULT,
@@ -437,6 +495,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static boolean hasSpace(LocalPlayer player) {
         var inv = player.getInventory();
         int size = Math.min(inv.getContainerSize(), 36);
+
         for (int i = 0; i < size; i++) {
             ItemStack stack = inv.getItem(i);
             if (stack.isEmpty()) return true;
@@ -460,7 +519,9 @@ public class AutoHuntClient implements ClientModInitializer {
         public static void load() {
             Path p = path();
             if (!Files.exists(p)) return;
+
             Properties prop = new Properties();
+
             try (InputStream in = Files.newInputStream(p)) {
                 prop.load(in);
                 enabled = Boolean.parseBoolean(
@@ -480,11 +541,13 @@ public class AutoHuntClient implements ClientModInitializer {
         public static void save() {
             Path p = path();
             Properties prop = new Properties();
+
             prop.setProperty("enabled", String.valueOf(enabled));
             prop.setProperty("scanRadius", String.valueOf(scanRadius));
             prop.setProperty("attackDistance", String.valueOf(attackDistance));
             prop.setProperty("attackInterval", String.valueOf(attackInterval));
             prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
+
             try {
                 Files.createDirectories(p.getParent());
                 try (OutputStream out = Files.newOutputStream(p)) {
