@@ -1,3 +1,4 @@
+
 package com.example.autohunt;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -164,7 +165,9 @@ public class AutoHuntClient implements ClientModInitializer {
             if (!pausedByFull) {
                 pausedByFull = true;
                 if (messageCooldown <= 0) {
-                    player.sendSystemMessage(Component.literal("§c[AutoHunt] 背包已满，暂停。腾出空位后继续。"));
+                    player.sendSystemMessage(Component.literal(
+                            "§c[AutoHunt] 背包已满，暂停。腾出空位后继续。"
+                    ));
                     messageCooldown = 80;
                 }
             }
@@ -172,13 +175,16 @@ public class AutoHuntClient implements ClientModInitializer {
         }
         if (pausedByFull && hasSpace(player)) {
             pausedByFull = false;
-            player.sendSystemMessage(Component.literal("§a[AutoHunt] 背包有空位，继续。"));
+            player.sendSystemMessage(Component.literal(
+                    "§a[AutoHunt] 背包有空位，继续。"
+            ));
         }
 
         double r = Config.scanRadius;
         AABB area = player.getBoundingBox().inflate(r, 6.0, r);
 
-        if (currentItem != null && (itemTicks > 80 || !currentItem.isAlive() || currentItem.getItem().isEmpty())) {
+        if (currentItem != null && (itemTicks > 80 || !currentItem.isAlive()
+                || currentItem.getItem().isEmpty())) {
             if (currentItem.isAlive()) {
                 ignoreItemId = currentItem.getId();
                 ignoreItemTicks = 120;
@@ -190,7 +196,8 @@ public class AutoHuntClient implements ClientModInitializer {
             clearStrafe(client);
         }
 
-        if (currentItem == null || (ignoreItemTicks > 0 && currentItem.getId() == ignoreItemId)) {
+        if (currentItem == null
+                || (ignoreItemTicks > 0 && currentItem.getId() == ignoreItemId)) {
             currentItem = pickNearestItem(client, player, area, r);
             itemTicks = 0;
             blockedTicks = 0;
@@ -207,7 +214,8 @@ public class AutoHuntClient implements ClientModInitializer {
                 itemTicks++;
                 return;
             }
-            faceToward(player, currentItem.getX() - player.getX(), 0, currentItem.getZ() - player.getZ());
+            faceToward(player, currentItem.getX() - player.getX(), 0,
+                    currentItem.getZ() - player.getZ());
             setForward(client, true);
             itemTicks++;
             handleObstacle(client, player, true);
@@ -240,7 +248,8 @@ public class AutoHuntClient implements ClientModInitializer {
 
         if (currentMob != null) {
             double dx = currentMob.getX() - player.getX();
-            double dy = currentMob.getY() + currentMob.getEyeHeight() * 0.6 - (player.getY() + player.getEyeHeight());
+            double dy = currentMob.getY() + currentMob.getEyeHeight() * 0.6
+                    - (player.getY() + player.getEyeHeight());
             double dz = currentMob.getZ() - player.getZ();
             double dist = Math.sqrt(currentMob.distanceToSqr(player));
 
@@ -269,9 +278,288 @@ public class AutoHuntClient implements ClientModInitializer {
         stopAutoMovement(client);
     }
 
-    private static ItemEntity pickNearestItem(Minecraft client, LocalPlayer player, AABB area, double r) {
+    private static ItemEntity pickNearestItem(
+            Minecraft client, LocalPlayer player, AABB area, double r) {
         if (client.level == null) return null;
         List<ItemEntity> items = client.level.getEntitiesOfClass(
                 ItemEntity.class,
                 area,
-                it -> i
+                it -> it.isAlive()
+                        && !it.getItem().isEmpty()
+                        && !(ignoreItemTicks > 0 && it.getId() == ignoreItemId)
+                        && it.distanceToSqr(player) <= r * r
+        );
+        return items.stream()
+                .min(Comparator.comparingDouble(it -> it.distanceToSqr(player)))
+                .orElse(null);
+    }
+
+    private static LivingEntity pickNearestMob(
+            Minecraft client, LocalPlayer player, AABB area, double r) {
+        if (client.level == null) return null;
+        List<Monster> mobs = client.level.getEntitiesOfClass(
+                Monster.class,
+                area,
+                m -> m.isAlive()
+                        && !m.isSpectator()
+                        && !(ignoreMobTicks > 0 && m.getId() == ignoreMobId)
+                        && m.distanceToSqr(player) <= r * r
+        );
+        return mobs.stream()
+                .min(Comparator.comparingDouble(m -> m.distanceToSqr(player)))
+                .orElse(null);
+    }
+
+    private static void handleObstacle(
+            Minecraft client, LocalPlayer player, boolean forItem) {
+        boolean colliding = player.horizontalCollision && player.onGround();
+        if (colliding) {
+            blockedTicks++;
+            if (strafeTicks <= 0 && blockedTicks >= 8) {
+                strafeTicks = 16;
+                strafeDir = -strafeDir;
+                blockedTicks = 0;
+            }
+            if (blockedTicks >= 35) {
+                if (forItem && currentItem != null) {
+                    ignoreItemId = currentItem.getId();
+                    ignoreItemTicks = 120;
+                    currentItem = null;
+                    itemTicks = 0;
+                } else if (currentMob != null) {
+                    ignoreMobId = currentMob.getId();
+                    ignoreMobTicks = 120;
+                    currentMob = null;
+                    mobTicks = 0;
+                }
+                blockedTicks = 0;
+                strafeTicks = 0;
+                clearStrafe(client);
+            }
+        } else {
+            blockedTicks = Math.max(0, blockedTicks - 1);
+        }
+
+        if (strafeTicks > 0) {
+            strafeTicks--;
+            setStrafe(client, strafeDir);
+        } else {
+            clearStrafe(client);
+        }
+    }
+
+    private static void attackMob(
+            Minecraft client, LocalPlayer player, LivingEntity target) {
+        if (target == null || !target.isAlive() || client.gameMode == null) return;
+        if (attackCooldownTicks > 0) return;
+        if (player.getAttackStrengthScale(0.5F) < 0.9F) return;
+
+        client.gameMode.attack(player, target);
+        player.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
+        attackCooldownTicks = Math.max(1, Config.attackInterval);
+    }
+
+    private static void releaseAttack(Minecraft client) {
+        client.options.keyAttack.setDown(false);
+    }
+
+    private static void faceToward(
+            LocalPlayer player, double dx, double dy, double dz) {
+        double horizSq = dx * dx + dz * dz;
+        float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0F);
+        float deltaYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
+        player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -18.0F, 18.0F));
+
+        if (horizSq > 0.01) {
+            float targetPitch = (float) (-(Math.toDegrees(
+                    Math.atan2(dy, Math.sqrt(horizSq)))));
+            float deltaPitch = targetPitch - player.getXRot();
+            player.setXRot(player.getXRot() + Mth.clamp(deltaPitch, -12.0F, 12.0F));
+        }
+    }
+
+    private static void setForward(Minecraft client, boolean forward) {
+        if (forward) {
+            client.options.keyUp.setDown(true);
+            client.options.keySprint.setDown(false);
+            autoForward = true;
+        } else {
+            stopForward(client);
+        }
+    }
+
+    private static void stopForward(Minecraft client) {
+        if (autoForward) {
+            client.options.keyUp.setDown(false);
+            client.options.keySprint.setDown(false);
+            autoForward = false;
+        }
+    }
+
+    private static void setStrafe(Minecraft client, int dir) {
+        clearStrafe(client);
+        if (dir > 0) {
+            client.options.keyRight.setDown(true);
+            autoStrafeR = true;
+        } else {
+            client.options.keyLeft.setDown(true);
+            autoStrafeL = true;
+        }
+    }
+
+    private static void clearStrafe(Minecraft client) {
+        if (autoStrafeL) {
+            client.options.keyLeft.setDown(false);
+            autoStrafeL = false;
+        }
+        if (autoStrafeR) {
+            client.options.keyRight.setDown(false);
+            autoStrafeR = false;
+        }
+    }
+
+    private static void stopAutoMovement(Minecraft client) {
+        stopForward(client);
+        clearStrafe(client);
+    }
+
+    private static boolean hasSpace(LocalPlayer player) {
+        var inv = player.getInventory();
+        int size = Math.min(inv.getContainerSize(), 36);
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (stack.isEmpty()) return true;
+            if (stack.getCount() < stack.getMaxStackSize()) return true;
+        }
+        return false;
+    }
+
+    public static class Config {
+        public static boolean enabled = false;
+        public static double scanRadius = 16.0;
+        public static double attackDistance = 2.8;
+        public static int attackInterval = 12;
+        public static boolean pauseWhenFull = true;
+
+        private static Path path() {
+            return FabricLoader.getInstance().getConfigDir()
+                    .resolve("autohunt.properties");
+        }
+
+        public static void load() {
+            Path p = path();
+            if (!Files.exists(p)) return;
+            Properties prop = new Properties();
+            try (InputStream in = Files.newInputStream(p)) {
+                prop.load(in);
+                enabled = Boolean.parseBoolean(
+                        prop.getProperty("enabled", "false"));
+                scanRadius = Double.parseDouble(
+                        prop.getProperty("scanRadius", "16.0"));
+                attackDistance = Double.parseDouble(
+                        prop.getProperty("attackDistance", "2.8"));
+                attackInterval = Integer.parseInt(
+                        prop.getProperty("attackInterval", "12"));
+                pauseWhenFull = Boolean.parseBoolean(
+                        prop.getProperty("pauseWhenFull", "true"));
+            } catch (Exception ignored) {
+            }
+        }
+
+        public static void save() {
+            Path p = path();
+            Properties prop = new Properties();
+            prop.setProperty("enabled", String.valueOf(enabled));
+            prop.setProperty("scanRadius", String.valueOf(scanRadius));
+            prop.setProperty("attackDistance", String.valueOf(attackDistance));
+            prop.setProperty("attackInterval", String.valueOf(attackInterval));
+            prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
+            try {
+                Files.createDirectories(p.getParent());
+                try (OutputStream out = Files.newOutputStream(p)) {
+                    prop.store(out, "AutoHunt Config");
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static class ConfigScreen extends Screen {
+        public ConfigScreen() {
+            super(Component.literal("AutoHunt 设置"));
+        }
+
+        @Override
+        protected void init() {
+            int cx = this.width / 2;
+            int y = this.height / 4;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("自动刷怪: "
+                            + (Config.enabled ? "§a开" : "§c关")),
+                    b -> {
+                        Config.enabled = !Config.enabled;
+                        if (!Config.enabled) {
+                            stopAutoMovement(Minecraft.getInstance());
+                            releaseAttack(Minecraft.getInstance());
+                        }
+                        Config.save();
+                        b.setMessage(Component.literal("自动刷怪: "
+                                + (Config.enabled ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("扫描半径: "
+                            + (int) Config.scanRadius + " 格"),
+                    b -> {
+                        if (Config.scanRadius < 32) Config.scanRadius += 4;
+                        else Config.scanRadius = 8;
+                        Config.save();
+                        b.setMessage(Component.literal("扫描半径: "
+                                + (int) Config.scanRadius + " 格"));
+                    }
+            ).bounds(cx - 110, y + 24, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("攻击距离: "
+                            + String.format("%.1f", Config.attackDistance) + " 格"),
+                    b -> {
+                        if (Config.attackDistance < 4.0) Config.attackDistance += 0.4;
+                        else Config.attackDistance = 2.0;
+                        Config.save();
+                        b.setMessage(Component.literal("攻击距离: "
+                                + String.format("%.1f", Config.attackDistance) + " 格"));
+                    }
+            ).bounds(cx - 110, y + 48, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("攻击间隔: "
+                            + Config.attackInterval + " tick"),
+                    b -> {
+                        if (Config.attackInterval < 30) Config.attackInterval += 2;
+                        else Config.attackInterval = 6;
+                        Config.save();
+                        b.setMessage(Component.literal("攻击间隔: "
+                                + Config.attackInterval + " tick"));
+                    }
+            ).bounds(cx - 110, y + 72, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("满包自动暂停: "
+                            + (Config.pauseWhenFull ? "§a开" : "§c关")),
+                    b -> {
+                        Config.pauseWhenFull = !Config.pauseWhenFull;
+                        Config.save();
+                        b.setMessage(Component.literal("满包自动暂停: "
+                                + (Config.pauseWhenFull ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 96, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("完成"),
+                    b -> this.onClose()
+            ).bounds(cx - 110, y + 132, 220, 20).build());
+        }
+    }
+}
