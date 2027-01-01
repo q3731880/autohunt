@@ -257,4 +257,148 @@ public class AutoHuntClient implements ClientModInitializer {
     private static void moveForward(Minecraft client, boolean forward) {
         if (forward) {
             client.options.keyUp.setDown(true);
-     
+            client.options.keySprint.setDown(false);
+            autoDriving = true;
+        } else if (autoDriving) {
+            client.options.keyUp.setDown(false);
+            client.options.keySprint.setDown(false);
+            autoDriving = false;
+        }
+        client.options.keyJump.setDown(false);
+    }
+
+    private static void stopAll(Minecraft client) {
+        if (autoDriving) {
+            client.options.keyUp.setDown(false);
+            client.options.keySprint.setDown(false);
+            autoDriving = false;
+        }
+        if (attacking) {
+            client.options.keyAttack.setDown(false);
+            attacking = false;
+        }
+        attackReleaseTicks = 0;
+        client.options.keyJump.setDown(false);
+    }
+
+    private static boolean hasSpace(LocalPlayer player) {
+        var inv = player.getInventory();
+        int size = Math.min(inv.getContainerSize(), 36);
+        for (int i = 0; i < size; i++) {
+            ItemStack stack = inv.getItem(i);
+            if (stack.isEmpty()) return true;
+            if (stack.getCount() < stack.getMaxStackSize()) return true;
+        }
+        return false;
+    }
+
+    public static class Config {
+        public static boolean enabled = false;
+        public static double scanRadius = 16.0;
+        public static double attackDistance = 2.8;
+        public static int attackInterval = 12;
+        public static boolean pauseWhenFull = true;
+
+        private static Path path() {
+            return FabricLoader.getInstance().getConfigDir().resolve("autohunt.properties");
+        }
+
+        public static void load() {
+            Path p = path();
+            if (!Files.exists(p)) return;
+            Properties prop = new Properties();
+            try (InputStream in = Files.newInputStream(p)) {
+                prop.load(in);
+                enabled = Boolean.parseBoolean(prop.getProperty("enabled", "false"));
+                scanRadius = Double.parseDouble(prop.getProperty("scanRadius", "16.0"));
+                attackDistance = Double.parseDouble(prop.getProperty("attackDistance", "2.8"));
+                attackInterval = Integer.parseInt(prop.getProperty("attackInterval", "12"));
+                pauseWhenFull = Boolean.parseBoolean(prop.getProperty("pauseWhenFull", "true"));
+            } catch (Exception ignored) {
+            }
+        }
+
+        public static void save() {
+            Path p = path();
+            Properties prop = new Properties();
+            prop.setProperty("enabled", String.valueOf(enabled));
+            prop.setProperty("scanRadius", String.valueOf(scanRadius));
+            prop.setProperty("attackDistance", String.valueOf(attackDistance));
+            prop.setProperty("attackInterval", String.valueOf(attackInterval));
+            prop.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
+            try {
+                Files.createDirectories(p.getParent());
+                try (OutputStream out = Files.newOutputStream(p)) {
+                    prop.store(out, "AutoHunt Config");
+                }
+            } catch (Exception ignored) {
+            }
+        }
+    }
+
+    public static class ConfigScreen extends Screen {
+        public ConfigScreen() {
+            super(Component.literal("AutoHunt 设置"));
+        }
+
+        @Override
+        protected void init() {
+            int cx = this.width / 2;
+            int y = this.height / 4;
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("自动刷怪: " + (Config.enabled ? "§a开" : "§c关")),
+                    b -> {
+                        Config.enabled = !Config.enabled;
+                        if (!Config.enabled) stopAll(Minecraft.getInstance());
+                        Config.save();
+                        b.setMessage(Component.literal("自动刷怪: " + (Config.enabled ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("扫描半径: " + (int) Config.scanRadius + " 格"),
+                    b -> {
+                        if (Config.scanRadius < 32) Config.scanRadius += 4;
+                        else Config.scanRadius = 8;
+                        Config.save();
+                        b.setMessage(Component.literal("扫描半径: " + (int) Config.scanRadius + " 格"));
+                    }
+            ).bounds(cx - 110, y + 24, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("攻击距离: " + String.format("%.1f", Config.attackDistance) + " 格"),
+                    b -> {
+                        if (Config.attackDistance < 4.0) Config.attackDistance += 0.4;
+                        else Config.attackDistance = 2.0;
+                        Config.save();
+                        b.setMessage(Component.literal("攻击距离: " + String.format("%.1f", Config.attackDistance) + " 格"));
+                    }
+            ).bounds(cx - 110, y + 48, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("攻击间隔: " + Config.attackInterval + " tick"),
+                    b -> {
+                        if (Config.attackInterval < 30) Config.attackInterval += 2;
+                        else Config.attackInterval = 6;
+                        Config.save();
+                        b.setMessage(Component.literal("攻击间隔: " + Config.attackInterval + " tick"));
+                    }
+            ).bounds(cx - 110, y + 72, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")),
+                    b -> {
+                        Config.pauseWhenFull = !Config.pauseWhenFull;
+                        Config.save();
+                        b.setMessage(Component.literal("满包自动暂停: " + (Config.pauseWhenFull ? "§a开" : "§c关")));
+                    }
+            ).bounds(cx - 110, y + 96, 220, 20).build());
+
+            this.addRenderableWidget(Button.builder(
+                    Component.literal("完成"),
+                    b -> this.onClose()
+            ).bounds(cx - 110, y + 132, 220, 20).build());
+        }
+    }
+}
