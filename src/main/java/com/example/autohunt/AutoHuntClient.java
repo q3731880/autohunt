@@ -43,9 +43,9 @@ public class AutoHuntClient implements ClientModInitializer {
     private static ItemEntity currentItem = null;
 
     private static int mobRetargetTicks = 0;
-    // v1.2.1：限制空目标时的扫描频率，降低高密度实体场景的查询开销。
-    private static int mobScanCooldown = 0;
-    private static int itemScanCooldown = 0;
+    // 无目标时降低实体扫描频率，避免每个客户端 tick 重复遍历实体列表。
+    private static int mobScanCooldownTicks = 0;
+    private static int itemScanCooldownTicks = 0;
     private static int mobTicks = 0;
     private static int itemTicks = 0;
     private static int blockedTicks = 0;
@@ -65,7 +65,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.1");
+                .orElse("1.2.4");
     }
 
     @Override
@@ -102,15 +102,21 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void onTick(Minecraft client) {
         LocalPlayer player = client.player;
-        if (player == null || client.level == null) return;
+        if (player == null || client.level == null) {
+            // 玩家/世界不可用时，清理 AutoHunt 自己接管的按键，避免残留输入。
+            stopAutoMovement(client);
+            releaseAttack(client);
+            clearTargets();
+            return;
+        }
 
         if (messageCooldown > 0) messageCooldown--;
         if (attackCooldownTicks > 0) attackCooldownTicks--;
         if (ignoreMobTicks > 0) ignoreMobTicks--;
         if (ignoreItemTicks > 0) ignoreItemTicks--;
         if (mobRetargetTicks > 0) mobRetargetTicks--;
-        if (mobScanCooldown > 0) mobScanCooldown--;
-        if (itemScanCooldown > 0) itemScanCooldown--;
+        if (mobScanCooldownTicks > 0) mobScanCooldownTicks--;
+        if (itemScanCooldownTicks > 0) itemScanCooldownTicks--;
 
         if (client.gui.screen() == null) {
             if (toggleKey != null) {
@@ -143,6 +149,7 @@ public class AutoHuntClient implements ClientModInitializer {
             pausedByFull = false;
             stopAutoMovement(client);
             releaseAttack(client);
+            clearTargets();
             return;
         }
 
@@ -199,20 +206,21 @@ public class AutoHuntClient implements ClientModInitializer {
             }
             currentItem = null;
             itemTicks = 0;
+            itemScanCooldownTicks = 0;
             blockedTicks = 0;
             strafeTicks = 0;
             clearStrafe(client);
         }
 
-        if ((currentItem == null
-                || (ignoreItemTicks > 0 && currentItem.getId() == ignoreItemId))
-                && itemScanCooldown <= 0) {
+        if (currentItem == null && itemScanCooldownTicks == 0) {
             currentItem = pickNearestItem(client, player, area, r);
-            itemScanCooldown = 5;
-            itemTicks = 0;
-            blockedTicks = 0;
-            strafeTicks = 0;
-            clearStrafe(client);
+            itemScanCooldownTicks = 5;
+            if (currentItem != null) {
+                itemTicks = 0;
+                blockedTicks = 0;
+                strafeTicks = 0;
+                clearStrafe(client);
+            }
         }
 
         if (currentItem != null) {
@@ -240,22 +248,29 @@ public class AutoHuntClient implements ClientModInitializer {
             }
             currentMob = null;
             mobTicks = 0;
+            mobScanCooldownTicks = 0;
             blockedTicks = 0;
             strafeTicks = 0;
             clearStrafe(client);
         }
 
-        if ((currentMob == null
-                || (ignoreMobTicks > 0 && currentMob.getId() == ignoreMobId)
-                || (mobRetargetTicks == 0 && currentMob.distanceToSqr(player) > 25.0))
-                && mobScanCooldown <= 0) {
+        boolean mobNeedsRetarget = currentMob != null
+                && ((ignoreMobTicks > 0 && currentMob.getId() == ignoreMobId)
+                || (mobRetargetTicks == 0 && currentMob.distanceToSqr(player) > 25.0));
+        if (mobNeedsRetarget) {
+            currentMob = null;
+            mobScanCooldownTicks = 0;
+        }
+        if (currentMob == null && mobScanCooldownTicks == 0) {
             currentMob = pickNearestMob(client, player, area, r);
-            mobScanCooldown = 10;
-            mobTicks = 0;
-            mobRetargetTicks = 10;
-            blockedTicks = 0;
-            strafeTicks = 0;
-            clearStrafe(client);
+            mobScanCooldownTicks = 10;
+            if (currentMob != null) {
+                mobTicks = 0;
+                mobRetargetTicks = 10;
+                blockedTicks = 0;
+                strafeTicks = 0;
+                clearStrafe(client);
+            }
         }
 
         if (currentMob != null) {
@@ -288,6 +303,18 @@ public class AutoHuntClient implements ClientModInitializer {
 
         releaseAttack(client);
         stopAutoMovement(client);
+    }
+
+    private static void clearTargets() {
+        currentMob = null;
+        currentItem = null;
+        mobTicks = 0;
+        itemTicks = 0;
+        mobRetargetTicks = 0;
+        mobScanCooldownTicks = 0;
+        itemScanCooldownTicks = 0;
+        blockedTicks = 0;
+        strafeTicks = 0;
     }
 
     private static ItemEntity pickNearestItem(
@@ -324,7 +351,7 @@ public class AutoHuntClient implements ClientModInitializer {
                         && !(ignoreMobTicks > 0 && m.getId() == ignoreMobId)
                         && m.distanceToSqr(player) <= r * r
         );
-        Monster nearest = null;
+        LivingEntity nearest = null;
         double nearestDistance = Double.MAX_VALUE;
         for (Monster mob : mobs) {
             double distance = mob.distanceToSqr(player);
@@ -336,7 +363,7 @@ public class AutoHuntClient implements ClientModInitializer {
         return nearest;
     }
 
-    // 检查方块是否有碰撞箱。
+    // v1.2.3：检查方块是否有碰撞箱。
     private static boolean hasCollision(LocalPlayer player, BlockPos pos) {
         return !player.level().getBlockState(pos)
                 .getCollisionShape(player.level(), pos).isEmpty();
@@ -358,6 +385,7 @@ public class AutoHuntClient implements ClientModInitializer {
         BlockPos head = feet.above();
         BlockPos support = feet.below();
 
+        // 前方身体空间必须可通行，脚下必须有碰撞支撑。
         return !hasCollision(player, feet)
                 && !hasCollision(player, head)
                 && hasCollision(player, support);
@@ -369,6 +397,7 @@ public class AutoHuntClient implements ClientModInitializer {
         boolean colliding = player.horizontalCollision && player.onGround();
 
         if (!forwardSafe) {
+            // 前方没有安全落脚点：停止向前，避免走下悬崖。
             stopForward(client);
             blockedTicks++;
 
@@ -554,22 +583,22 @@ public class AutoHuntClient implements ClientModInitializer {
                         prop.getProperty("attackInterval", "12"));
                 pauseWhenFull = Boolean.parseBoolean(
                         prop.getProperty("pauseWhenFull", "true"));
-                sanitize();
             } catch (Exception ignored) {
-                sanitize();
+                // 配置文件损坏时保留默认值，避免启动失败。
             }
+            normalize();
         }
 
-        private static void sanitize() {
+        private static void normalize() {
             if (!Double.isFinite(scanRadius)) scanRadius = 16.0;
             if (!Double.isFinite(attackDistance)) attackDistance = 2.8;
-            scanRadius = Mth.clamp(scanRadius, 8.0, 48.0);
+            scanRadius = Mth.clamp(scanRadius, 4.0, 48.0);
             attackDistance = Mth.clamp(attackDistance, 2.0, 5.0);
-            attackInterval = Mth.clamp(attackInterval, 6, 40);
+            attackInterval = Mth.clamp(attackInterval, 1, 40);
         }
 
         public static void save() {
-            sanitize();
+            normalize();
             Path p = path();
             Properties prop = new Properties();
 
