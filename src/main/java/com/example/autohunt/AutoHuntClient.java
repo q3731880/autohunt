@@ -1,4 +1,3 @@
-
 package com.example.autohunt;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -33,7 +32,7 @@ import java.util.List;
 import java.util.Properties;
 
 /**
- * AutoHunt v1.2.7
+ * AutoHunt v1.2.8
  * Author: q3731880
  *
  * 保留自动寻怪、自动攻击、自动拾取、绕障碍、满包暂停、H 开关、J 设置和配置持久化。
@@ -50,9 +49,9 @@ public class AutoHuntClient implements ClientModInitializer {
     private static final double LOOT_SPOT_RADIUS_SQUARED = 36.0;
     private static final int MAX_ATTACK_RECORDS = 16;
     private static final int MAX_LOOT_SPOTS = 12;
-    // 击杀后最多花 12 秒回到现场并收集掉落物；抵达后至少等待 4 秒，兼容延迟生成的掉落。
+    // 击杀后最多花 12 秒回到现场并收集掉落物；抵达后等待约 1.2 秒，再恢复寻怪。
     private static final int LOOT_PRIORITY_TICKS = 240;
-    private static final int LOOT_ARRIVAL_WAIT_TICKS = 80;
+    private static final int LOOT_ARRIVAL_WAIT_TICKS = 24;
     private static final double LOOT_SPOT_ARRIVAL_DISTANCE_SQUARED = 1.44;
 
     private static boolean autoForward;
@@ -84,7 +83,6 @@ public class AutoHuntClient implements ClientModInitializer {
     private static final List<AttackRecord> ATTACK_RECORDS = new ArrayList<>();
     // 一段时间内保留多个击杀点，连续杀怪时不会被最新一次击杀覆盖。
     private static final List<KillSpot> LOOT_SPOTS = new ArrayList<>();
-
     // 当前必须优先返回处理的最新击杀点；非空期间暂停切换到其他怪物。
     private static KillSpot priorityLootSpot;
     private static int lootPriorityTicks;
@@ -96,7 +94,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.7");
+                .orElse("1.2.8");
     }
 
     @Override
@@ -351,7 +349,8 @@ public class AutoHuntClient implements ClientModInitializer {
                 iterator.remove();
             } else if (target.isRemoved()) {
                 // 服务器可能先移除实体、稍后/不同步更新客户端生命值。
-                // 对辅助近期实际攻击过的目标，按疑似击杀处理，避免直接丢弃击杀点。
+                // 对辅助近期实际攻击过且仍在追踪窗口中的目标，按疑似击杀处理，
+                // 避免在“实体已移除但血量仍大于 0”时直接丢弃击杀点。
                 activateLootPriority(rememberKillLocation(target));
                 iterator.remove();
             } else if (record.ticksLeft <= 0) {
@@ -429,7 +428,7 @@ public class AutoHuntClient implements ClientModInitializer {
             resetNavigation(client);
         }
 
-        // 优先级期间每 tick 重扫，减少掉落物刚生成时被漏过的机会。
+        // 优先级期间每 tick/近每 tick 重扫，减少掉落物刚生成时被漏过的机会。
         if (currentItem == null && itemScanCooldownTicks == 0) {
             currentItem = pickEligibleItem(
                     client, player, area, radius, priorityLootSpot);
