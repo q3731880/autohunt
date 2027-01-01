@@ -33,24 +33,27 @@ import java.util.List;
 import java.util.Properties;
 
 /**
- * AutoHunt v1.2.6
+ * AutoHunt v1.2.7
  * Author: q3731880
  *
  * 保留自动寻怪、自动攻击、自动拾取、绕障碍、满包暂停、H 开关、J 设置和配置持久化。
- * 掉落物追踪改为“辅助攻击目标 -> 观察死亡 -> 记录击杀位置 -> 持续扫描该位置附近掉落物”。
+ * 击杀后先回击杀点并持续搜索掉落物，完成拾取窗口后再恢复寻怪。
  */
 public class AutoHuntClient implements ClientModInitializer {
 
     private static final double ATTACK_DISTANCE = 2.8;
     private static final double WEAPON_ATTACK_SPEED = 1.8;
     // 20 ticks / 1.8 攻速约为 11.11 ticks；再由原版攻击蓄力进度作二次保护。
-    private static final int ATTACK_INTERVAL_TICKS =
-            (int) Math.round(20.0 / WEAPON_ATTACK_SPEED);
+    private static final int ATTACK_INTERVAL_TICKS = (int) Math.round(20.0 / WEAPON_ATTACK_SPEED);
     private static final int KILL_TRACK_TICKS = 80;
     private static final int LOOT_SPOT_TICKS = 300;
     private static final double LOOT_SPOT_RADIUS_SQUARED = 36.0;
     private static final int MAX_ATTACK_RECORDS = 16;
     private static final int MAX_LOOT_SPOTS = 12;
+    // 击杀后最多花 12 秒回到现场并收集掉落物；抵达后至少等待 4 秒，兼容延迟生成的掉落。
+    private static final int LOOT_PRIORITY_TICKS = 240;
+    private static final int LOOT_ARRIVAL_WAIT_TICKS = 80;
+    private static final double LOOT_SPOT_ARRIVAL_DISTANCE_SQUARED = 1.44;
 
     private static boolean autoForward;
     private static boolean autoStrafeL;
@@ -82,13 +85,18 @@ public class AutoHuntClient implements ClientModInitializer {
     // 一段时间内保留多个击杀点，连续杀怪时不会被最新一次击杀覆盖。
     private static final List<KillSpot> LOOT_SPOTS = new ArrayList<>();
 
+    // 当前必须优先返回处理的最新击杀点；非空期间暂停切换到其他怪物。
+    private static KillSpot priorityLootSpot;
+    private static int lootPriorityTicks;
+    private static int lootArrivalTicks;
+
     private static KeyMapping toggleKey;
     private static KeyMapping settingsKey;
 
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.6");
+                .orElse("1.2.7");
     }
 
     @Override
@@ -101,23 +109,18 @@ public class AutoHuntClient implements ClientModInitializer {
         toggleKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autohunt.toggle", h.getType(), h.getValue(),
                 KeyMapping.Category.GAMEPLAY));
-
         settingsKey = KeyMappingHelper.registerKeyMapping(new KeyMapping(
                 "key.autohunt.settings", j.getType(), j.getValue(),
                 KeyMapping.Category.GAMEPLAY));
 
         ClientPlayConnectionEvents.JOIN.register((handler, sender, client) -> {
             resetState(client);
-
             if (client.player != null) {
                 client.player.sendSystemMessage(Component.literal(
                         "§b[AutoHunt] v" + modVersion() + " 加载成功！H 开关 / J 设置"));
             }
         });
-
-        ClientPlayConnectionEvents.DISCONNECT.register(
-                (handler, client) -> resetState(client));
-
+        ClientPlayConnectionEvents.DISCONNECT.register((handler, client) -> resetState(client));
         ClientTickEvents.START_CLIENT_TICK.register(AutoHuntClient::onTick);
     }
 
@@ -126,7 +129,9 @@ public class AutoHuntClient implements ClientModInitializer {
         clearTargets();
         ATTACK_RECORDS.clear();
         LOOT_SPOTS.clear();
-
+        priorityLootSpot = null;
+        lootPriorityTicks = 0;
+        lootArrivalTicks = 0;
         pauseTicks = 0;
         pausedByFull = false;
         messageCooldown = 0;
@@ -137,7 +142,6 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void onTick(Minecraft client) {
         LocalPlayer player = client.player;
-
         if (player == null || client.level == null) {
             stopAutoMovement(client);
             clearTargets();
@@ -157,37 +161,26 @@ public class AutoHuntClient implements ClientModInitializer {
         if (client.gui.screen() == null) {
             while (toggleKey != null && toggleKey.consumeClick()) {
                 Config.enabled = !Config.enabled;
-
-                if (!Config.enabled) {
-                    resetState(client);
-                }
-
+                if (!Config.enabled) resetState(client);
                 Config.save();
-
                 player.sendSystemMessage(Component.literal(
-                        "§b[AutoHunt] "
-                                + (Config.enabled ? "§a开启" : "§c关闭")));
+                        "§b[AutoHunt] " + (Config.enabled ? "§a开启" : "§c关闭")));
             }
-
             while (settingsKey != null && settingsKey.consumeClick()) {
                 client.gui.setScreen(new ConfigScreen());
             }
         }
 
-        if (client.gui.screen() != null
-                || player.isSpectator()
-                || player.isDeadOrDying()) {
+        if (client.gui.screen() != null || player.isSpectator() || player.isDeadOrDying()) {
             stopAutoMovement(client);
             return;
         }
-
         if (!Config.enabled) {
             stopAutoMovement(client);
             clearTargets();
             pausedByFull = false;
             return;
         }
-
         if (pauseTicks > 0) {
             pauseTicks--;
             stopAutoMovement(client);
@@ -200,7 +193,6 @@ public class AutoHuntClient implements ClientModInitializer {
                 || (!autoForward && client.options.keyUp.isDown())
                 || (!autoStrafeL && client.options.keyLeft.isDown())
                 || (!autoStrafeR && client.options.keyRight.isDown());
-
         if (manualInput) {
             pauseTicks = 10;
             stopAutoMovement(client);
@@ -209,61 +201,58 @@ public class AutoHuntClient implements ClientModInitializer {
 
         if (Config.pauseWhenFull && !hasSpace(player)) {
             stopAutoMovement(client);
-
             if (!pausedByFull) {
                 pausedByFull = true;
-
                 if (messageCooldown <= 0) {
                     player.sendSystemMessage(Component.literal(
                             "§c[AutoHunt] 背包已满，暂停。腾出空位后继续。"));
                     messageCooldown = 80;
                 }
             }
-
             return;
         }
-
         if (pausedByFull) {
             pausedByFull = false;
-            player.sendSystemMessage(Component.literal(
-                    "§a[AutoHunt] 背包有空位，继续。"));
+            player.sendSystemMessage(Component.literal("§a[AutoHunt] 背包有空位，继续。"));
         }
 
         double radius = Config.scanRadius;
         AABB area = player.getBoundingBox().inflate(radius, 6.0, radius);
 
         // 目标死亡与目标超时分开处理：只有真正死亡才会由攻击记录登记击杀点。
-        if (currentMob != null
-                && (!currentMob.isAlive() || currentMob.isRemoved())) {
-
+        if (currentMob != null && (!currentMob.isAlive() || currentMob.isRemoved())) {
             if (currentMob.getHealth() > 0.0F && currentMob.isRemoved()) {
                 removeAttackRecord(currentMob.getId());
             }
-
             currentMob = null;
             mobTicks = 0;
             mobScanCooldownTicks = 0;
             resetNavigation(client);
-
         } else if (currentMob != null
                 && (currentMob.distanceToSqr(player) > radius * radius * 1.5
                 || mobTicks > 100)) {
-
             removeAttackRecord(currentMob.getId());
             ignoreMobId = currentMob.getId();
             ignoreMobTicks = 25;
-
             currentMob = null;
             mobTicks = 0;
             mobScanCooldownTicks = 0;
             resetNavigation(client);
         }
 
-        // 始终优先找怪，避免大量掉落物拖慢攻击。
+        // 击杀后先执行拾取任务：返回死亡点，优先追逐该点附近的掉落物，
+        // 抵达后反复扫描，兼容服务器延迟生成掉落；任务完成后才重新寻怪。
+        if (priorityLootSpot != null) {
+            if (lootPriorityTicks <= 0 || priorityLootSpot.ticksLeft <= 0) {
+                finishLootPriority(client);
+            } else if (tickLootPriority(client, player, area, radius)) {
+                return;
+            }
+        }
+
         if (currentMob == null && mobScanCooldownTicks == 0) {
             currentMob = pickNearestMob(client, player, area, radius);
             mobScanCooldownTicks = currentMob == null ? 2 : 3;
-
             if (currentMob != null) {
                 mobTicks = 0;
                 resetNavigation(client);
@@ -276,17 +265,13 @@ public class AutoHuntClient implements ClientModInitializer {
             itemScanCooldownTicks = 0;
 
             double dx = currentMob.getX() - player.getX();
-            double dy = currentMob.getY()
-                    + currentMob.getEyeHeight() * 0.6
+            double dy = currentMob.getY() + currentMob.getEyeHeight() * 0.6
                     - (player.getY() + player.getEyeHeight());
             double dz = currentMob.getZ() - player.getZ();
-
             double distance = Math.sqrt(currentMob.distanceToSqr(player));
-            float targetYaw = (float)
-                    (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
+            float targetYaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
 
             faceToward(player, dx, dy, dz);
-
             if (distance > ATTACK_DISTANCE) {
                 setForward(client, true);
                 handleObstacle(client, player, false);
@@ -295,32 +280,25 @@ public class AutoHuntClient implements ClientModInitializer {
                 clearStrafe(client);
                 blockedTicks = 0;
                 strafeTicks = 0;
-
-                float remainingYaw =
-                        Mth.wrapDegrees(targetYaw - player.getYRot());
-
+                float remainingYaw = Mth.wrapDegrees(targetYaw - player.getYRot());
                 if (Math.abs(remainingYaw) < 15.0F) {
                     attackMob(client, player, currentMob);
                 }
             }
-
             mobTicks++;
             return;
         }
 
         stopAutoMovement(client);
 
-        if (currentItem != null
-                && (!currentItem.isAlive()
+        if (currentItem != null && (!currentItem.isAlive()
                 || currentItem.getItem().isEmpty()
                 || itemTicks > 160
                 || !isEligibleDrop(currentItem))) {
-
             if (currentItem.isAlive()) {
                 ignoreItemId = currentItem.getId();
                 ignoreItemTicks = 20;
             }
-
             currentItem = null;
             itemTicks = 0;
             itemScanCooldownTicks = 0;
@@ -330,7 +308,6 @@ public class AutoHuntClient implements ClientModInitializer {
         if (currentItem == null && itemScanCooldownTicks == 0) {
             currentItem = pickEligibleItem(client, player, area, radius);
             itemScanCooldownTicks = currentItem == null ? 2 : 1;
-
             if (currentItem != null) {
                 itemTicks = 0;
                 resetNavigation(client);
@@ -339,17 +316,13 @@ public class AutoHuntClient implements ClientModInitializer {
 
         if (currentItem != null) {
             double distance = Math.sqrt(currentItem.distanceToSqr(player));
-
             if (distance <= 1.0) {
                 stopAutoMovement(client);
                 itemTicks++;
                 return;
             }
-
-            faceToward(player,
-                    currentItem.getX() - player.getX(), 0,
+            faceToward(player, currentItem.getX() - player.getX(), 0,
                     currentItem.getZ() - player.getZ());
-
             setForward(client, true);
             handleObstacle(client, player, true);
             itemTicks++;
@@ -358,43 +331,37 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void tickLootSpots() {
         Iterator<KillSpot> iterator = LOOT_SPOTS.iterator();
-
         while (iterator.hasNext()) {
             KillSpot spot = iterator.next();
             spot.ticksLeft--;
-
-            if (spot.ticksLeft <= 0) {
-                iterator.remove();
-            }
+            if (spot.ticksLeft <= 0) iterator.remove();
         }
     }
 
     private static void updateAttackedTargets() {
         Iterator<AttackRecord> iterator = ATTACK_RECORDS.iterator();
-
         while (iterator.hasNext()) {
             AttackRecord record = iterator.next();
             LivingEntity target = record.target;
             record.ticksLeft--;
 
             if (target.getHealth() <= 0.0F || target.isDeadOrDying()) {
-                // 不依赖客户端可能不同步的 getLastHurtByMob()。
-                // 只有辅助实际攻击过、且在追踪窗口内死亡的目标才登记击杀位置。
-                if (record.ticksLeft >= 0) {
-                    rememberKillLocation(target);
-                }
-
+                // 记录仍在追踪名单里的真实死亡，不在 ticksLeft 刚好归零时漏记。
+                activateLootPriority(rememberKillLocation(target));
                 iterator.remove();
-
-            } else if (target.isRemoved() || record.ticksLeft <= 0) {
+            } else if (target.isRemoved()) {
+                // 服务器可能先移除实体、稍后/不同步更新客户端生命值。
+                // 对辅助近期实际攻击过的目标，按疑似击杀处理，避免直接丢弃击杀点。
+                activateLootPriority(rememberKillLocation(target));
+                iterator.remove();
+            } else if (record.ticksLeft <= 0) {
                 iterator.remove();
             }
         }
     }
 
-    private static void rememberKillLocation(LivingEntity target) {
-        if (target == null) return;
-
+    private static KillSpot rememberKillLocation(LivingEntity target) {
+        if (target == null) return null;
         double x = target.getX();
         double y = target.getY();
         double z = target.getZ();
@@ -404,121 +371,227 @@ public class AutoHuntClient implements ClientModInitializer {
             double dx = spot.x - x;
             double dy = spot.y - y;
             double dz = spot.z - z;
-
             if (dx * dx + dy * dy + dz * dz <= 4.0) {
                 spot.ticksLeft = LOOT_SPOT_TICKS;
-                return;
+                return spot;
             }
         }
-
         if (LOOT_SPOTS.size() >= MAX_LOOT_SPOTS) {
-            LOOT_SPOTS.remove(0);
+            KillSpot removed = LOOT_SPOTS.remove(0);
+            if (priorityLootSpot == removed) priorityLootSpot = null;
         }
-
-        LOOT_SPOTS.add(new KillSpot(x, y, z, LOOT_SPOT_TICKS));
+        KillSpot spot = new KillSpot(x, y, z, LOOT_SPOT_TICKS);
+        LOOT_SPOTS.add(spot);
+        return spot;
     }
 
-    private static boolean isEligibleDrop(ItemEntity item) {
-        if (item == null
-                || !item.isAlive()
-                || item.getItem().isEmpty()
-                || LOOT_SPOTS.isEmpty()) {
+    private static void activateLootPriority(KillSpot spot) {
+        if (spot == null) return;
+        priorityLootSpot = spot;
+        lootPriorityTicks = LOOT_PRIORITY_TICKS;
+        lootArrivalTicks = 0;
+        // 不让旧怪物目标抢回控制权；下一步由拾取状态机处理。
+        currentMob = null;
+        mobTicks = 0;
+        mobScanCooldownTicks = 0;
+        currentItem = null;
+        itemTicks = 0;
+        itemScanCooldownTicks = 0;
+    }
+
+    /**
+     * @return true 表示本 tick 已由拾取优先流程处理，不应转去攻击其他怪物。
+     */
+    private static boolean tickLootPriority(
+            Minecraft client, LocalPlayer player, AABB area, double radius) {
+        if (priorityLootSpot == null) return false;
+
+        lootPriorityTicks--;
+        if (lootPriorityTicks <= 0 || priorityLootSpot.ticksLeft <= 0) {
+            finishLootPriority(client);
             return false;
         }
 
-        for (KillSpot spot : LOOT_SPOTS) {
-            double dx = item.getX() - spot.x;
-            double dy = item.getY() - spot.y;
-            double dz = item.getZ() - spot.z;
+        currentMob = null;
+        mobTicks = 0;
 
-            if (dx * dx + dy * dy + dz * dz
-                    <= LOOT_SPOT_RADIUS_SQUARED) {
-                return true;
+        if (currentItem != null && (!currentItem.isAlive()
+                || currentItem.getItem().isEmpty()
+                || itemTicks > 160
+                || !isEligibleDrop(currentItem, priorityLootSpot))) {
+            if (currentItem.isAlive()) {
+                ignoreItemId = currentItem.getId();
+                ignoreItemTicks = 8;
+            }
+            currentItem = null;
+            itemTicks = 0;
+            itemScanCooldownTicks = 0;
+            resetNavigation(client);
+        }
+
+        // 优先级期间每 tick 重扫，减少掉落物刚生成时被漏过的机会。
+        if (currentItem == null && itemScanCooldownTicks == 0) {
+            currentItem = pickEligibleItem(
+                    client, player, area, radius, priorityLootSpot);
+            itemScanCooldownTicks = 1;
+            if (currentItem != null) {
+                itemTicks = 0;
+                lootArrivalTicks = 0;
+                resetNavigation(client);
             }
         }
 
+        if (currentItem != null) {
+            double distance = Math.sqrt(currentItem.distanceToSqr(player));
+            if (distance <= 1.0) {
+                stopAutoMovement(client);
+                itemTicks++;
+                // 等待游戏引擎完成拾取；若还有其他掉落物，会继续扫描。
+                lootArrivalTicks = 0;
+                return true;
+            }
+            faceToward(player,
+                    currentItem.getX() - player.getX(),
+                    currentItem.getY() - player.getY(),
+                    currentItem.getZ() - player.getZ());
+            setForward(client, true);
+            handleObstacle(client, player, true);
+            itemTicks++;
+            lootArrivalTicks = 0;
+            return true;
+        }
+
+        // 没有发现掉落物也不能直接放弃：先实际回到怪物死亡位置。
+        double dx = priorityLootSpot.x - player.getX();
+        double dy = priorityLootSpot.y - player.getY();
+        double dz = priorityLootSpot.z - player.getZ();
+        double horizontalDistanceSquared = dx * dx + dz * dz;
+        if (horizontalDistanceSquared > LOOT_SPOT_ARRIVAL_DISTANCE_SQUARED) {
+            faceToward(player, dx, dy, dz);
+            setForward(client, true);
+            handleObstacle(client, player, true);
+            lootArrivalTicks = 0;
+            return true;
+        }
+
+        // 到达死亡点后停留搜索，给延迟生成的掉落物时间出现。
+        stopAutoMovement(client);
+        clearStrafe(client);
+        lootArrivalTicks++;
+        if (lootArrivalTicks >= LOOT_ARRIVAL_WAIT_TICKS) {
+            finishLootPriority(client);
+            return false;
+        }
+        return true;
+    }
+
+    private static void finishLootPriority(Minecraft client) {
+        priorityLootSpot = null;
+        lootPriorityTicks = 0;
+        lootArrivalTicks = 0;
+        currentItem = null;
+        itemTicks = 0;
+        itemScanCooldownTicks = 0;
+        resetNavigation(client);
+        stopAutoMovement(client);
+    }
+
+    private static boolean isEligibleDrop(ItemEntity item) {
+        if (item == null || !item.isAlive() || item.getItem().isEmpty() || LOOT_SPOTS.isEmpty()) {
+            return false;
+        }
+        for (KillSpot spot : LOOT_SPOTS) {
+            if (isEligibleDrop(item, spot)) return true;
+        }
         return false;
+    }
+
+    private static boolean isEligibleDrop(ItemEntity item, KillSpot spot) {
+        if (item == null || !item.isAlive() || item.getItem().isEmpty() || spot == null) {
+            return false;
+        }
+        double dx = item.getX() - spot.x;
+        double dy = item.getY() - spot.y;
+        double dz = item.getZ() - spot.z;
+        return dx * dx + dy * dy + dz * dz <= LOOT_SPOT_RADIUS_SQUARED;
     }
 
     private static ItemEntity pickEligibleItem(
             Minecraft client, LocalPlayer player, AABB area, double radius) {
+        return pickEligibleItem(client, player, area, radius, null);
+    }
 
-        if (client.level == null || LOOT_SPOTS.isEmpty()) return null;
+    private static ItemEntity pickEligibleItem(
+            Minecraft client, LocalPlayer player, AABB area, double radius, KillSpot focusSpot) {
+        if (client.level == null || (focusSpot == null && LOOT_SPOTS.isEmpty())) return null;
+
+        // 有明确击杀点时，以击杀点为中心搜物品，不再受玩家当前高度 +/-6 格限制。
+        // 这样能找到台阶、斜坡或高低差位置上已经生成的掉落物。
+        AABB searchArea = area;
+        if (focusSpot != null) {
+            double range = Math.sqrt(LOOT_SPOT_RADIUS_SQUARED);
+            searchArea = new AABB(
+                    focusSpot.x - range, focusSpot.y - range, focusSpot.z - range,
+                    focusSpot.x + range, focusSpot.y + range, focusSpot.z + range);
+        }
 
         List<ItemEntity> items = client.level.getEntitiesOfClass(
-                ItemEntity.class,
-                area,
+                ItemEntity.class, searchArea,
                 item -> item.isAlive()
                         && !item.getItem().isEmpty()
-                        && !(ignoreItemTicks > 0
-                        && item.getId() == ignoreItemId)
-                        && item.distanceToSqr(player) <= radius * radius
-                        && isEligibleDrop(item));
+                        && !(ignoreItemTicks > 0 && item.getId() == ignoreItemId)
+                        && (focusSpot == null
+                        ? item.distanceToSqr(player) <= radius * radius && isEligibleDrop(item)
+                        : isEligibleDrop(item, focusSpot)));
 
         ItemEntity nearest = null;
         double nearestDistance = Double.MAX_VALUE;
-
         for (ItemEntity item : items) {
             double distance = item.distanceToSqr(player);
-
             if (distance < nearestDistance) {
                 nearestDistance = distance;
                 nearest = item;
             }
         }
-
         return nearest;
     }
 
     private static LivingEntity pickNearestMob(
             Minecraft client, LocalPlayer player, AABB area, double radius) {
-
         if (client.level == null) return null;
-
         List<Monster> mobs = client.level.getEntitiesOfClass(
-                Monster.class,
-                area,
+                Monster.class, area,
                 mob -> mob.isAlive()
                         && !mob.isSpectator()
-                        && !(ignoreMobTicks > 0
-                        && mob.getId() == ignoreMobId)
+                        && !(ignoreMobTicks > 0 && mob.getId() == ignoreMobId)
                         && mob.distanceToSqr(player) <= radius * radius);
 
         LivingEntity nearest = null;
         double nearestDistance = Double.MAX_VALUE;
-
         for (Monster mob : mobs) {
             double distance = mob.distanceToSqr(player);
-
             if (distance < nearestDistance) {
                 nearestDistance = distance;
                 nearest = mob;
             }
         }
-
         return nearest;
     }
 
     private static void recordAttack(LivingEntity target) {
         if (target == null) return;
-
         for (AttackRecord record : ATTACK_RECORDS) {
             if (record.target.getId() == target.getId()) {
                 record.ticksLeft = KILL_TRACK_TICKS;
                 return;
             }
         }
-
-        if (ATTACK_RECORDS.size() >= MAX_ATTACK_RECORDS) {
-            ATTACK_RECORDS.remove(0);
-        }
-
+        if (ATTACK_RECORDS.size() >= MAX_ATTACK_RECORDS) ATTACK_RECORDS.remove(0);
         ATTACK_RECORDS.add(new AttackRecord(target, KILL_TRACK_TICKS));
     }
 
     private static void removeAttackRecord(int entityId) {
-        ATTACK_RECORDS.removeIf(
-                record -> record.target.getId() == entityId);
+        ATTACK_RECORDS.removeIf(record -> record.target.getId() == entityId);
     }
 
     private static boolean hasCollision(LocalPlayer player, BlockPos pos) {
@@ -533,14 +606,10 @@ public class AutoHuntClient implements ClientModInitializer {
         double rx = Math.cos(yaw);
         double rz = Math.sin(yaw);
 
-        int x = Mth.floor(
-                player.getX() + fx * 0.85 + rx * side * 0.55);
-        int z = Mth.floor(
-                player.getZ() + fz * 0.85 + rz * side * 0.55);
+        int x = Mth.floor(player.getX() + fx * 0.85 + rx * side * 0.55);
+        int z = Mth.floor(player.getZ() + fz * 0.85 + rz * side * 0.55);
         int y = Mth.floor(player.getY());
-
         BlockPos feet = new BlockPos(x, y, z);
-
         return !hasCollision(player, feet)
                 && !hasCollision(player, feet.above())
                 && hasCollision(player, feet.below());
@@ -548,46 +617,34 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void handleObstacle(
             Minecraft client, LocalPlayer player, boolean forItem) {
-
         boolean forwardSafe = safeAhead(player, 0);
         boolean colliding = player.horizontalCollision && player.onGround();
 
         if (!forwardSafe) {
             stopForward(client);
             blockedTicks++;
-
             boolean leftSafe = safeAhead(player, -1);
             boolean rightSafe = safeAhead(player, 1);
-
             if (strafeTicks <= 0) {
                 if (leftSafe || rightSafe) {
-                    strafeDir = leftSafe && rightSafe
-                            ? -strafeDir
-                            : (rightSafe ? 1 : -1);
+                    strafeDir = leftSafe && rightSafe ? -strafeDir : (rightSafe ? 1 : -1);
                     strafeTicks = 10;
                 } else {
                     clearStrafe(client);
                     strafeTicks = 0;
                 }
             }
-
         } else if (colliding) {
             blockedTicks++;
-
             if (strafeTicks <= 0 && blockedTicks >= 6) {
                 boolean leftSafe = safeAhead(player, -1);
                 boolean rightSafe = safeAhead(player, 1);
-
                 if (leftSafe || rightSafe) {
-                    strafeDir = leftSafe && rightSafe
-                            ? -strafeDir
-                            : (rightSafe ? 1 : -1);
+                    strafeDir = leftSafe && rightSafe ? -strafeDir : (rightSafe ? 1 : -1);
                     strafeTicks = 10;
                 }
-
                 blockedTicks = 0;
             }
-
         } else {
             blockedTicks = Math.max(0, blockedTicks - 1);
         }
@@ -599,17 +656,14 @@ public class AutoHuntClient implements ClientModInitializer {
                 currentItem = null;
                 itemTicks = 0;
                 itemScanCooldownTicks = 0;
-
             } else if (currentMob != null) {
                 ignoreMobId = currentMob.getId();
                 ignoreMobTicks = 20;
                 removeAttackRecord(currentMob.getId());
-
                 currentMob = null;
                 mobTicks = 0;
                 mobScanCooldownTicks = 0;
             }
-
             blockedTicks = 0;
             strafeTicks = 0;
             clearStrafe(client);
@@ -627,45 +681,28 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void attackMob(
             Minecraft client, LocalPlayer player, LivingEntity target) {
-
-        if (target == null
-                || !target.isAlive()
-                || client.gameMode == null) {
-            return;
-        }
-
+        if (target == null || !target.isAlive() || client.gameMode == null) return;
         if (attackCooldownTicks > 0) return;
-
         // 使用原版攻速蓄力，确保没有蓄满时不挥击；固定 11 ticks 对应 1.8 攻速。
         if (player.getAttackStrengthScale(0.5F) < 0.99F) return;
 
         client.gameMode.attack(player, target);
         player.swing(InteractionHand.MAIN_HAND, SwingAnimation.DEFAULT, true);
-
         recordAttack(target);
         attackCooldownTicks = ATTACK_INTERVAL_TICKS;
     }
 
     private static void faceToward(
             LocalPlayer player, double dx, double dy, double dz) {
-
         double horizontalSq = dx * dx + dz * dz;
-        float yaw = (float)
-                (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
-
+        float yaw = (float) (Math.toDegrees(Math.atan2(dz, dx)) - 90.0);
         float deltaYaw = Mth.wrapDegrees(yaw - player.getYRot());
-
-        player.setYRot(player.getYRot()
-                + Mth.clamp(deltaYaw, -24.0F, 24.0F));
+        player.setYRot(player.getYRot() + Mth.clamp(deltaYaw, -24.0F, 24.0F));
 
         if (horizontalSq > 0.01) {
-            float pitch = (float) -Math.toDegrees(
-                    Math.atan2(dy, Math.sqrt(horizontalSq)));
-
+            float pitch = (float) -Math.toDegrees(Math.atan2(dy, Math.sqrt(horizontalSq)));
             float deltaPitch = Mth.wrapDegrees(pitch - player.getXRot());
-
-            player.setXRot(player.getXRot()
-                    + Mth.clamp(deltaPitch, -12.0F, 12.0F));
+            player.setXRot(player.getXRot() + Mth.clamp(deltaPitch, -12.0F, 12.0F));
         }
     }
 
@@ -690,7 +727,6 @@ public class AutoHuntClient implements ClientModInitializer {
 
     private static void setStrafe(Minecraft client, int dir) {
         clearStrafe(client);
-
         if (dir > 0) {
             client.options.keyRight.setDown(true);
             autoStrafeR = true;
@@ -705,7 +741,6 @@ public class AutoHuntClient implements ClientModInitializer {
             client.options.keyLeft.setDown(false);
             autoStrafeL = false;
         }
-
         if (autoStrafeR) {
             client.options.keyRight.setDown(false);
             autoStrafeR = false;
@@ -737,16 +772,10 @@ public class AutoHuntClient implements ClientModInitializer {
     private static boolean hasSpace(LocalPlayer player) {
         var inventory = player.getInventory();
         int size = Math.min(inventory.getContainerSize(), 36);
-
         for (int i = 0; i < size; i++) {
             ItemStack stack = inventory.getItem(i);
-
-            if (stack.isEmpty()
-                    || stack.getCount() < stack.getMaxStackSize()) {
-                return true;
-            }
+            if (stack.isEmpty() || stack.getCount() < stack.getMaxStackSize()) return true;
         }
-
         return false;
     }
 
@@ -777,13 +806,11 @@ public class AutoHuntClient implements ClientModInitializer {
     public static class Config {
         public static boolean enabled = false;
         public static double scanRadius = 18.0;
-
         // 保留原功能但不再放进设置界面。
         public static boolean pauseWhenFull = true;
 
         private static Path path() {
-            return FabricLoader.getInstance().getConfigDir()
-                    .resolve("autohunt.properties");
+            return FabricLoader.getInstance().getConfigDir().resolve("autohunt.properties");
         }
 
         public static void load() {
@@ -791,23 +818,14 @@ public class AutoHuntClient implements ClientModInitializer {
             if (!Files.exists(path)) return;
 
             Properties properties = new Properties();
-
             try (InputStream in = Files.newInputStream(path)) {
                 properties.load(in);
-
-                enabled = Boolean.parseBoolean(
-                        properties.getProperty("enabled", "false"));
-
-                scanRadius = Double.parseDouble(
-                        properties.getProperty("scanRadius", "18.0"));
-
-                pauseWhenFull = Boolean.parseBoolean(
-                        properties.getProperty("pauseWhenFull", "true"));
-
+                enabled = Boolean.parseBoolean(properties.getProperty("enabled", "false"));
+                scanRadius = Double.parseDouble(properties.getProperty("scanRadius", "18.0"));
+                pauseWhenFull = Boolean.parseBoolean(properties.getProperty("pauseWhenFull", "true"));
             } catch (Exception ignored) {
                 // 配置内容损坏时使用默认值，不让配置文件导致游戏启动失败。
             }
-
             normalize();
         }
 
@@ -818,22 +836,16 @@ public class AutoHuntClient implements ClientModInitializer {
 
         public static void save() {
             normalize();
-
             Properties properties = new Properties();
             properties.setProperty("enabled", String.valueOf(enabled));
             properties.setProperty("scanRadius", String.valueOf(scanRadius));
-            properties.setProperty(
-                    "pauseWhenFull", String.valueOf(pauseWhenFull));
-
+            properties.setProperty("pauseWhenFull", String.valueOf(pauseWhenFull));
             Path path = path();
-
             try {
                 Files.createDirectories(path.getParent());
-
                 try (OutputStream out = Files.newOutputStream(path)) {
                     properties.store(out, "AutoHunt Config");
                 }
-
             } catch (Exception ignored) {
                 // 配置保存失败不应导致游戏崩溃。
             }
@@ -851,25 +863,17 @@ public class AutoHuntClient implements ClientModInitializer {
             int y = height / 4;
 
             addRenderableWidget(Button.builder(
-                    Component.literal("自动刷怪: "
-                            + (Config.enabled ? "§a开" : "§c关")),
+                    Component.literal("自动刷怪: " + (Config.enabled ? "§a开" : "§c关")),
                     button -> {
                         Config.enabled = !Config.enabled;
-
-                        if (!Config.enabled) {
-                            resetState(Minecraft.getInstance());
-                        }
-
+                        if (!Config.enabled) resetState(Minecraft.getInstance());
                         Config.save();
-
                         button.setMessage(Component.literal(
-                                "自动刷怪: "
-                                        + (Config.enabled ? "§a开" : "§c关")));
+                                "自动刷怪: " + (Config.enabled ? "§a开" : "§c关")));
                     }).bounds(cx - 110, y, 220, 20).build());
 
             addRenderableWidget(Button.builder(
-                    Component.literal("扫描半径: "
-                            + (int) Config.scanRadius + " 格（点击切换）"),
+                    Component.literal("扫描半径: " + (int) Config.scanRadius + " 格（点击切换）"),
                     button -> {
                         if (Config.scanRadius < 16.0) {
                             Config.scanRadius = 18.0;
@@ -878,12 +882,9 @@ public class AutoHuntClient implements ClientModInitializer {
                         } else {
                             Config.scanRadius = 15.0;
                         }
-
                         Config.save();
-
                         button.setMessage(Component.literal(
-                                "扫描半径: "
-                                        + (int) Config.scanRadius + " 格（点击切换）"));
+                                "扫描半径: " + (int) Config.scanRadius + " 格（点击切换）"));
                     }).bounds(cx - 110, y + 28, 220, 20).build());
 
             addRenderableWidget(Button.builder(
