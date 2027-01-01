@@ -14,10 +14,12 @@ import net.minecraft.client.gui.screens.Screen;
 import net.minecraft.client.player.LocalPlayer;
 import net.minecraft.network.chat.Component;
 import net.minecraft.util.Mth;
+import net.minecraft.world.InteractionHand;
 import net.minecraft.world.entity.LivingEntity;
 import net.minecraft.world.entity.item.ItemEntity;
 import net.minecraft.world.entity.monster.Monster;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.component.SwingAnimation;
 import net.minecraft.world.phys.AABB;
 
 import java.io.InputStream;
@@ -60,7 +62,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.1");
+                .orElse("1.2.2");
     }
 
     @Override
@@ -173,6 +175,7 @@ public class AutoHuntClient implements ClientModInitializer {
             }
             return;
         }
+
         if (pausedByFull && hasSpace(player)) {
             pausedByFull = false;
             player.sendSystemMessage(Component.literal(
@@ -352,10 +355,18 @@ public class AutoHuntClient implements ClientModInitializer {
             Minecraft client, LocalPlayer player, LivingEntity target) {
         if (target == null || !target.isAlive() || client.gameMode == null) return;
         if (attackCooldownTicks > 0) return;
+
         if (player.getAttackStrengthScale(0.5F) < 0.9F) return;
 
         client.gameMode.attack(player, target);
-        player.swing(net.minecraft.world.InteractionHand.MAIN_HAND);
+
+        // 新版 Minecraft 的挥手动画需要三个参数。
+        player.swing(
+                InteractionHand.MAIN_HAND,
+                SwingAnimation.DEFAULT,
+                true
+        );
+
         attackCooldownTicks = Math.max(1, Config.attackInterval);
     }
 
