@@ -1,3 +1,4 @@
+
 package com.example.autohunt;
 
 import com.mojang.blaze3d.platform.InputConstants;
@@ -32,11 +33,11 @@ import java.util.List;
 import java.util.Properties;
 
 /**
- * AutoHunt v1.2.8
+ * AutoHunt v1.2.9
  * Author: q3731880
  *
  * 保留自动寻怪、自动攻击、自动拾取、绕障碍、满包暂停、H 开关、J 设置和配置持久化。
- * 击杀后先回击杀点并持续搜索掉落物，完成拾取窗口后再恢复寻怪。
+ * 击杀后立刻追踪该击杀点的掉落物；靠近并吸取后马上恢复寻怪，不再原地固定等待。
  */
 public class AutoHuntClient implements ClientModInitializer {
 
@@ -49,10 +50,12 @@ public class AutoHuntClient implements ClientModInitializer {
     private static final double LOOT_SPOT_RADIUS_SQUARED = 36.0;
     private static final int MAX_ATTACK_RECORDS = 16;
     private static final int MAX_LOOT_SPOTS = 12;
-    // 击杀后最多花 12 秒回到现场并收集掉落物；抵达后等待约 1.2 秒，再恢复寻怪。
+    // 单次击杀拾取优先最多持续 12 秒；无掉落物时只留 5 ticks 观察窗口，避免原地空等。
     private static final int LOOT_PRIORITY_TICKS = 240;
-    private static final int LOOT_ARRIVAL_WAIT_TICKS = 24;
-    private static final double LOOT_SPOT_ARRIVAL_DISTANCE_SQUARED = 1.44;
+    private static final int LOOT_EMPTY_GRACE_TICKS = 5;
+    // 靠近掉落物中心后让原版自动吸取；如果 1 秒仍未吸入，跳过卡住的物品继续处理其他掉落。
+    private static final double LOOT_PICKUP_DISTANCE_SQUARED = 0.25;
+    private static final int LOOT_NEAR_ITEM_MAX_TICKS = 20;
 
     private static boolean autoForward;
     private static boolean autoStrafeL;
@@ -83,10 +86,11 @@ public class AutoHuntClient implements ClientModInitializer {
     private static final List<AttackRecord> ATTACK_RECORDS = new ArrayList<>();
     // 一段时间内保留多个击杀点，连续杀怪时不会被最新一次击杀覆盖。
     private static final List<KillSpot> LOOT_SPOTS = new ArrayList<>();
-    // 当前必须优先返回处理的最新击杀点；非空期间暂停切换到其他怪物。
+    // 当前必须优先处理的击杀点；非空期间暂停切换到其他怪物。
     private static KillSpot priorityLootSpot;
     private static int lootPriorityTicks;
-    private static int lootArrivalTicks;
+    private static int lootEmptyTicks;
+    private static int lootNearItemTicks;
 
     private static KeyMapping toggleKey;
     private static KeyMapping settingsKey;
@@ -94,7 +98,7 @@ public class AutoHuntClient implements ClientModInitializer {
     private static String modVersion() {
         return FabricLoader.getInstance().getModContainer("autohunt")
                 .map(m -> m.getMetadata().getVersion().getFriendlyString())
-                .orElse("1.2.8");
+                .orElse("1.2.9");
     }
 
     @Override
@@ -129,7 +133,8 @@ public class AutoHuntClient implements ClientModInitializer {
         LOOT_SPOTS.clear();
         priorityLootSpot = null;
         lootPriorityTicks = 0;
-        lootArrivalTicks = 0;
+        lootEmptyTicks = 0;
+        lootNearItemTicks = 0;
         pauseTicks = 0;
         pausedByFull = false;
         messageCooldown = 0;
@@ -217,7 +222,7 @@ public class AutoHuntClient implements ClientModInitializer {
         double radius = Config.scanRadius;
         AABB area = player.getBoundingBox().inflate(radius, 6.0, radius);
 
-        // 目标死亡与目标超时分开处理：只有真正死亡才会由攻击记录登记击杀点。
+        // 处理当前目标状态。击杀点的登记由 updateAttackedTargets() 负责。
         if (currentMob != null && (!currentMob.isAlive() || currentMob.isRemoved())) {
             if (currentMob.getHealth() > 0.0F && currentMob.isRemoved()) {
                 removeAttackRecord(currentMob.getId());
@@ -238,8 +243,8 @@ public class AutoHuntClient implements ClientModInitializer {
             resetNavigation(client);
         }
 
-        // 击杀后先执行拾取任务：返回死亡点，优先追逐该点附近的掉落物，
-        // 抵达后反复扫描，兼容服务器延迟生成掉落；任务完成后才重新寻怪。
+        // 击杀后先执行拾取任务：直接追踪该击杀点附近的掉落物。
+        // 物品吸取后快速扫描其余掉落；连续 5 ticks 没有材料便恢复寻怪。
         if (priorityLootSpot != null) {
             if (lootPriorityTicks <= 0 || priorityLootSpot.ticksLeft <= 0) {
                 finishLootPriority(client);
@@ -388,18 +393,21 @@ public class AutoHuntClient implements ClientModInitializer {
         if (spot == null) return;
         priorityLootSpot = spot;
         lootPriorityTicks = LOOT_PRIORITY_TICKS;
-        lootArrivalTicks = 0;
-        // 不让旧怪物目标抢回控制权；下一步由拾取状态机处理。
+        lootEmptyTicks = 0;
+        lootNearItemTicks = 0;
+
+        // 击杀成立后立刻抢占寻怪状态，先拿刚掉落的材料，不再继续追下一只怪。
         currentMob = null;
         mobTicks = 0;
         mobScanCooldownTicks = 0;
         currentItem = null;
         itemTicks = 0;
         itemScanCooldownTicks = 0;
+        resetNavigation(Minecraft.getInstance());
     }
 
     /**
-     * @return true 表示本 tick 已由拾取优先流程处理，不应转去攻击其他怪物。
+     * @return true 表示本 tick 由拾取优先流程处理；false 表示可以立刻恢复寻怪。
      */
     private static boolean tickLootPriority(
             Minecraft client, LocalPlayer player, AABB area, double radius) {
@@ -411,44 +419,57 @@ public class AutoHuntClient implements ClientModInitializer {
             return false;
         }
 
+        // 拾取期间不允许原目标或其他怪物抢回控制权。
         currentMob = null;
         mobTicks = 0;
 
         if (currentItem != null && (!currentItem.isAlive()
                 || currentItem.getItem().isEmpty()
-                || itemTicks > 160
                 || !isEligibleDrop(currentItem, priorityLootSpot))) {
-            if (currentItem.isAlive()) {
-                ignoreItemId = currentItem.getId();
-                ignoreItemTicks = 8;
-            }
             currentItem = null;
             itemTicks = 0;
+            lootNearItemTicks = 0;
             itemScanCooldownTicks = 0;
+            lootEmptyTicks = 0;
             resetNavigation(client);
         }
 
-        // 优先级期间每 tick/近每 tick 重扫，减少掉落物刚生成时被漏过的机会。
-        if (currentItem == null && itemScanCooldownTicks == 0) {
+        // 击杀点周围每 tick 扫描：物品一旦出现就立即追，不再等待固定 1.2 秒。
+        if (currentItem == null) {
             currentItem = pickEligibleItem(
                     client, player, area, radius, priorityLootSpot);
-            itemScanCooldownTicks = 1;
             if (currentItem != null) {
                 itemTicks = 0;
-                lootArrivalTicks = 0;
+                lootNearItemTicks = 0;
+                lootEmptyTicks = 0;
                 resetNavigation(client);
             }
         }
 
         if (currentItem != null) {
-            double distance = Math.sqrt(currentItem.distanceToSqr(player));
-            if (distance <= 1.0) {
+            double distanceSquared = currentItem.distanceToSqr(player);
+            if (distanceSquared <= LOOT_PICKUP_DISTANCE_SQUARED) {
+                // 进入贴近距离后让游戏原版自动吸取；不再盲目继续移动冲过物品。
                 stopAutoMovement(client);
+                clearStrafe(client);
+                lootNearItemTicks++;
                 itemTicks++;
-                // 等待游戏引擎完成拾取；若还有其他掉落物，会继续扫描。
-                lootArrivalTicks = 0;
+
+                // 正常掉落物会自动进入背包。如果物品一直无法吸取（例如被阻挡），
+                // 不让它无限卡住刷怪流程；短暂跳过后仍可能拾取其他材料。
+                if (lootNearItemTicks >= LOOT_NEAR_ITEM_MAX_TICKS) {
+                    ignoreItemId = currentItem.getId();
+                    ignoreItemTicks = 100;
+                    currentItem = null;
+                    itemTicks = 0;
+                    lootNearItemTicks = 0;
+                    itemScanCooldownTicks = 0;
+                    resetNavigation(client);
+                }
                 return true;
             }
+
+            lootNearItemTicks = 0;
             faceToward(player,
                     currentItem.getX() - player.getX(),
                     currentItem.getY() - player.getY(),
@@ -456,28 +477,16 @@ public class AutoHuntClient implements ClientModInitializer {
             setForward(client, true);
             handleObstacle(client, player, true);
             itemTicks++;
-            lootArrivalTicks = 0;
             return true;
         }
 
-        // 没有发现掉落物也不能直接放弃：先实际回到怪物死亡位置。
-        double dx = priorityLootSpot.x - player.getX();
-        double dy = priorityLootSpot.y - player.getY();
-        double dz = priorityLootSpot.z - player.getZ();
-        double horizontalDistanceSquared = dx * dx + dz * dz;
-        if (horizontalDistanceSquared > LOOT_SPOT_ARRIVAL_DISTANCE_SQUARED) {
-            faceToward(player, dx, dy, dz);
-            setForward(client, true);
-            handleObstacle(client, player, true);
-            lootArrivalTicks = 0;
-            return true;
-        }
-
-        // 到达死亡点后停留搜索，给延迟生成的掉落物时间出现。
+        // 该击杀点连续 5 ticks 都没有发现未拾取物品，立刻切回寻找下一只怪。
+        // 不再先跑回原地站 1.2 秒；如果物品刚好晚一瞬间生成，这 0.25 秒窗口仍会接住。
         stopAutoMovement(client);
         clearStrafe(client);
-        lootArrivalTicks++;
-        if (lootArrivalTicks >= LOOT_ARRIVAL_WAIT_TICKS) {
+        lootNearItemTicks = 0;
+        lootEmptyTicks++;
+        if (lootEmptyTicks >= LOOT_EMPTY_GRACE_TICKS) {
             finishLootPriority(client);
             return false;
         }
@@ -487,7 +496,8 @@ public class AutoHuntClient implements ClientModInitializer {
     private static void finishLootPriority(Minecraft client) {
         priorityLootSpot = null;
         lootPriorityTicks = 0;
-        lootArrivalTicks = 0;
+        lootEmptyTicks = 0;
+        lootNearItemTicks = 0;
         currentItem = null;
         itemTicks = 0;
         itemScanCooldownTicks = 0;
